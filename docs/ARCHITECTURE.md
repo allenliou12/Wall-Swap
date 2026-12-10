@@ -72,6 +72,8 @@ the portable zip and the installer.
 
 1. Timer or menu → `_change_wallpaper` takes `change_lock` (or drops the request).
 2. `_do_change_wallpaper`: skip if a fullscreen app is in front (and `pause_in_fullscreen` is on); `settings.reload()` picks up hand edits.
+   From here until it is set (or fails), `fetching()` dims the tray icon and the tooltip and menu line say
+   "Getting a new wallpaper…"; a Next click that changes nothing gets a plain notification (`next_failed_message`).
 3. `get_new_wallpaper`: one `snapshot()`; weighted pick from `source_weights` (off, empty and 0% sources dropped),
    then fall back to general Wallhaven, then local, but only to sources that have a share.
 4. Online sources run through `download_wallpaper`: fetch → re-save as JPEG → delete the temp file → cleanup.

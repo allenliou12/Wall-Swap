@@ -11,6 +11,7 @@ Usage (see README.md):
 
 import asyncio
 import collections
+import contextlib
 import copy
 import ctypes
 import ctypes.wintypes
@@ -1725,6 +1726,19 @@ def next_change_text(paused: bool, outcome: str | None, remaining_seconds: int) 
     return f"Trying again in {wait}" if outcome == "failed" else f"Next change in {wait}"
 
 
+BUSY_TEXT = "Getting a new wallpaper…"  # tooltip and menu line while a wallpaper is being fetched
+
+
+def next_failed_message(outcome: str) -> str | None:
+    """The notification after a Next Wallpaper click that didn't change the wallpaper, in plain words; None when
+    there is nothing to say ("set", or "busy": the dimmed icon already shows a change is running)."""
+    return {
+        "failed": "Couldn't get a new wallpaper right now. WallSwap will try again soon.",
+        "nothing": "There's no wallpaper to switch to. Check your sources in Settings.",
+        "skipped": "The wallpaper will change once the fullscreen app closes.",
+    }.get(outcome)
+
+
 def menu_is_open() -> bool:
     """Whether a popup menu (ours or any app's) is on screen. Rebuilding the tray menu destroys the one being
     shown, so the once-a-minute refresh of its countdown waits for this to be False."""
@@ -1762,6 +1776,7 @@ class WallSwapApp:
         self.last_outcome: str | None = None  # what the last change attempt did, for the tray menu's status line
         self.status_shown = ""               # the status line as the tray menu was last built with
         self.change_lock = threading.Lock()  # one wallpaper change at a time
+        self.busy = False                    # a new wallpaper is being fetched: the icon is dimmed meanwhile
         self.folder_dialog_open = False
         self.root = None  # the hidden Tk root; every Tk call happens on its (the main) thread
         self.ui_calls = queue.SimpleQueue()  # calls from other threads waiting for the Tk thread
@@ -1784,6 +1799,8 @@ class WallSwapApp:
                 tinted = Image.blend(img, tint, 0.45)
                 tinted.putalpha(img.getchannel("A"))
                 img = tinted
+            if self.busy:
+                img.putalpha(img.getchannel("A").point(lambda a: a * 2 // 5))  # dimmed while fetching
             return img
         except Exception:
             # Fallback if icon file is missing
@@ -1809,6 +1826,8 @@ class WallSwapApp:
 
     def status_text(self) -> str:
         """The tray menu's line under the version: when the next change is due, or why it is waiting."""
+        if self.busy:
+            return BUSY_TEXT
         wait = (self.retry_after or settings.interval_seconds) - self.elapsed
         return next_change_text(self.paused, self.last_outcome if self.retry_after else None, wait)
 
@@ -1817,11 +1836,44 @@ class WallSwapApp:
         if self.icon:
             self.icon.update_menu()
 
+    def tooltip_text(self) -> str:
+        if self.busy:
+            return f"WallSwap: {BUSY_TEXT}"
+        return f"WallSwap: {self.current.title}"[:127] if self.current else f"WallSwap {APP_VERSION}"
+
+    @contextlib.contextmanager
+    def fetching(self):
+        """While a new wallpaper is fetched and set: the tray icon is dimmed and its tooltip and menu line say so,
+        so a click on Next visibly did something."""
+        self._set_busy(True)
+        try:
+            yield
+        finally:
+            self._set_busy(False)
+
+    def _set_busy(self, busy: bool):
+        self.busy = busy
+        if not self.icon:
+            return
+        try:
+            self.icon.icon = self.create_tray_icon()
+            self.icon.title = self.tooltip_text()
+            if not menu_is_open():  # rebuilding would close a menu being read; tick() catches up later
+                self.refresh_menu()
+        except Exception:
+            log.exception("Couldn't update the tray icon")  # only the busy sign is lost, never the change
+
     # ── Wallpaper changes ──
     def next_wallpaper(self, _=None):
         """Manually trigger next wallpaper and reset timer."""
         self.elapsed = 0
-        threading.Thread(target=self._change_wallpaper, daemon=True).start()
+        threading.Thread(target=self._next_by_hand, daemon=True).start()
+
+    def _next_by_hand(self):
+        """A Next Wallpaper click: change it now, and say so in plain words when that didn't work."""
+        message = next_failed_message(self._change_wallpaper())
+        if message:
+            self.notify(message)
 
     def _change_wallpaper(self, gentle: bool = False) -> str:
         """Fetch and set a new wallpaper, unless a change is already in progress. Returns what happened
@@ -1874,16 +1926,17 @@ class WallSwapApp:
             return "nothing"
         log.info("Fetching new wallpaper..." if online else
                  "Metered connection: picking from your folders, nothing is downloaded")
-        wallpaper = get_new_wallpaper() if online else get_new_wallpaper(online=False)
-        if not wallpaper:
-            log.warning("Could not fetch a new wallpaper this round")
-            return "failed"
-        previous = self.current
-        try:
-            self._show(wallpaper)
-        except Exception as e:
-            log.error(f"Failed to set wallpaper: {e}")
-            return "failed"
+        with self.fetching():
+            wallpaper = get_new_wallpaper() if online else get_new_wallpaper(online=False)
+            if not wallpaper:
+                log.warning("Could not fetch a new wallpaper this round")
+                return "failed"
+            previous = self.current
+            try:
+                self._show(wallpaper)
+            except Exception as e:
+                log.error(f"Failed to set wallpaper: {e}")
+                return "failed"
         if previous:
             self.history.append(previous)
         self.refresh_menu()
@@ -1900,7 +1953,7 @@ class WallSwapApp:
         self.current = wallpaper
         self.wallpapers_set += 1
         if self.icon:
-            self.icon.title = f"WallSwap: {wallpaper.title}"[:127]
+            self.icon.title = self.tooltip_text()
 
     def previous_wallpaper(self, _=None):
         """Go back to the wallpaper shown before this one (tray thread: the work happens on its own thread)."""
@@ -1976,7 +2029,7 @@ class WallSwapApp:
             for earlier in [w for w in self.history if w.key == wallpaper.key]:
                 self.history.remove(earlier)
             if self.icon:
-                self.icon.title = f"WallSwap {APP_VERSION}"
+                self.icon.title = self.tooltip_text()
             self.refresh_menu()
             self.notify(f"{wallpaper.title} won't be shown again. To undo, remove its line from "
                         f"{BLOCKED_FILE.name}.", "Blocked")
